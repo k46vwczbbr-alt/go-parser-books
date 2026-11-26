@@ -1,0 +1,25 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15.3-alpine
+    container_name: postgresDBScraper
+    restart: always
+    volumes:
+      - "postgresDataScraper:/var/lib/postgresql/data:rw"
+    ports:
+      - "${POSTGRES_PORT}:5432"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+
+volumes:
+  postgresDataScraper:
+
+#image: Мы используем легковесный образ PostgreSQL (postgres:15.3-alpine).
+#container_name: Имя контейнера установлено как postgresDBScraper для простоты идентификации.
+#restart: Параметр always автоматически перезапустит контейнер в случае его сбоя.
+#volumes: postgresDataScraper — это volume, в котором будут храниться данные базы данных. Он позволяет сохранять данные даже при остановке или перезапуске контейнера.
+#ports: Связывает порт контейнера (5432) с локальным портом, указанным в переменной окружения POSTGRES_PORT.
+#environment: Переменные окружения, необходимые для настройки базы данных: POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB.
