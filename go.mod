@@ -5,6 +5,7 @@ go 1.27.0
 require (
 	github.com/gocolly/colly/v2 v2.3.0
 	go.uber.org/zap v1.28.0
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

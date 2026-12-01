@@ -1,149 +1,173 @@
 package main
 
 import (
-	"fmt"       // форматированный вывод в консоль (Printf)
-	"strings"   // работа со строками: TrimSpace (обрезка пробелов), TrimPrefix (отрезание префикса)
-	"time"      // константы времени (2 * time.Second) для лимитера запросов
+	"bufio"     // Для чтения команд с клавиатуры
+	"flag"      // Для разбора аргументов команд
+	"fmt"
+	"log"       // Для ошибок загрузки конфигурации (как в первом коде)
+	"os"
+	"strings"   // Для очистки текста
+	"time"      // Для задержки между запросами
 
-	"github.com/gocolly/colly/v2" // фреймворк для веб-скрапинга: загрузка страниц + парсинг HTML по CSS-селекторам
-	"go.uber.org/zap"             // высокопроизводительный структурированный логгер (JSON-поля вместо fmt.Println)
+	"github.com/gocolly/colly/v2" // Веб-скрапинг
+	"go.uber.org/zap"             // Логирование
+	"gopkg.in/yaml.v3"            // Чтение config/config.yaml
 )
 
-// Category описывает одну категорию книг на сайте.
-// Указатель на структуру (*Category) используется, чтобы не копировать
-// объект при каждом append в слайс.
-type Category struct {
-	Name string // название категории, например "Science"
-	Href string // абсолютная ссылка на страницу категории
+// ---------- Конфигурация (из первого кода) ----------
+
+// Config — общая конфигурация приложения (config/config.yaml)
+type Config struct {
+	Parser   ParserConfig   `yaml:"parser"`   // Настройки веб-скрапера
+	Database DatabaseConfig `yaml:"database"` // Настройки подключения к БД
+	Worker   WorkerConfig   `yaml:"worker"`   // Настройки фонового воркера
 }
 
-// Book описывает одну книгу.
-type Book struct {
-	Title        string // полное название книги
-	Price        string // цена в том виде, как на сайте: "£23.88"
-	Availability string // статус наличия: "In stock"
-	Rating       string // рейтинг из CSS-класса: "One", "Three", "Five"
-	URL          string // абсолютная ссылка на страницу книги
+// ParserConfig — параметры парсера книг
+type ParserConfig struct {
+	BaseURL   string `yaml:"base_url"`   // Адрес сайта для парсинга
+	MaxBooks  int    `yaml:"max_books"`  // Лимит книг на категорию
+	DelaySec  int    `yaml:"delay_sec"`  // Задержка между запросами, сек
+	RandomSec int    `yaml:"random_sec"` // Случайная добавка к задержке, сек
 }
 
-// main — точка входа программы.
-// Общая логика: получить список категорий с главной страницы,
-// затем для каждой категории собрать первые 10 книг и вывести их.
-func main() {
-	// Логгер в режиме разработки: цветной, читаемый вывод.
-	// Второе возвращаемое значение — error — игнорируется ("_"),
-	// потому что NewDevelopment падает только при некорректных опциях,
-	// а их тут нет. В продакшене ошибку лучше проверять.
-	logger, _ := zap.NewDevelopment()
+// DatabaseConfig — параметры подключения к PostgreSQL
+type DatabaseConfig struct {
+	URL string `yaml:"url"` // Строка подключения (DSN)
+}
 
-	// defer откладывает вызов Sync до выхода из main.
-	// zap буферизует записи, и без Sync часть логов могла бы не успеть записаться.
-	defer logger.Sync()
+// WorkerConfig — параметры фонового обработчика задач
+type WorkerConfig struct {
+	Type          int `yaml:"type"`          // Тип воркера (стратегия обработки)
+	MaxRecipes    int `yaml:"maxRecipes"`    // Максимум задач за один цикл
+	Timeout       int `yaml:"timeout"`       // Таймаут на задачу, сек
+	MaxRetries    int `yaml:"maxRetries"`    // Число повторных попыток
+	RetryInterval int `yaml:"retryInterval"` // Пауза между попытками, сек
+}
 
-	// Шаг 1: парсим главную страницу и собираем категории
-	categories := GetCategoryList(logger)
-fmt.Println("step")
-	// Шаг 2: проходим по каждой категории
-	for _, cat := range categories {
-		// Логируем, какая категория обрабатывается (zap.String — типизированное поле лога)
-		logger.Info("Парсинг категории", zap.String("category", cat.Name))
-
-		// Шаг 3: собираем книги категории, максимум 10 штук
-		books, err := GetBookList(cat.Href, 10, logger)
-		if err != nil {
-			// Если что-то пошло не так — логируем и переходим к следующей категории,
-			// не прерывая всю программу (continue)
-			logger.Error("Ошибка при получении книг", zap.Error(err))
-			continue
-		}
-		// Шаг 4: выводим результаты в консоль
-		for _, b := range books {
-			fmt.Printf("Название: %s | Цена: %s | Наличие: %s | Рейтинг: %s | URL: %s\n",
-				b.Title, b.Price, b.Availability, b.Rating, b.URL)
-		}
+// LoadConfig читает YAML-файл, подставляет значения по умолчанию и проверяет их
+func LoadConfig(path string) (*Config, error) {
+	cfg := &Config{
+		Parser: ParserConfig{
+			BaseURL:   "https://books.toscrape.com/",
+			MaxBooks:  10,
+			DelaySec:  2,
+			RandomSec: 1,
+		},
+		Worker: WorkerConfig{
+			Type:          1,
+			MaxRecipes:    20,
+			Timeout:       30,
+			MaxRetries:    3,
+			RetryInterval: 5,
+		},
 	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось прочитать %s: %w", path, err)
+	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("ошибка разбора %s: %w", path, err)
+	}
+
+	// Базовая проверка значений, чтобы не ловить проблемы в рантайме
+	if cfg.Parser.BaseURL == "" {
+		return nil, fmt.Errorf("parser.base_url не задан")
+	}
+	if cfg.Parser.MaxBooks <= 0 {
+		return nil, fmt.Errorf("parser.max_books должен быть > 0")
+	}
+
+	return cfg, nil
 }
 
-// GetCategoryList загружает главную страницу сайта и извлекает ссылки
-// на все категории из бокового меню. Возвращает слайс указателей на Category.
-func GetCategoryList(logger *zap.Logger) []*Category {
-	// Слайс, в который обработчик будет складывать категории.
-	// Обратите внимание: он объявлен ДО регистрации обработчика,
-	// чтобы замыкание (closure) могло в него писать.
+// ---------- Модели данных ----------
+
+// Category хранит информацию о категории книг
+type Category struct {
+	Name string // Название категории (например, "Science")
+	Href string // Ссылка на страницу категории
+}
+
+// Book хранит информацию о книге
+type Book struct {
+	Title        string // Название книги
+	Price        string // Цена книги
+	Availability string // Наличие на складе
+	Rating       string // Рейтинг (например, "Three", "Five")
+	URL          string // Ссылка на страницу книги
+}
+
+// ---------- Парсер ----------
+
+// initColly инициализирует Colly с ограничением скорости из конфига
+func initColly(cfg *Config) *colly.Collector {
+	c := colly.NewCollector(
+		colly.AllowedDomains("books.toscrape.com"),
+	)
+
+	// Ограничиваем скорость запросов, чтобы не перегружать сайт
+	c.Limit(&colly.LimitRule{
+		DomainGlob:  "books.toscrape.com",
+		Delay:       time.Duration(cfg.Parser.DelaySec) * time.Second,
+		RandomDelay: time.Duration(cfg.Parser.RandomSec) * time.Second,
+	})
+
+	return c
+}
+
+// GetCategoryList возвращает список категорий сайта
+func GetCategoryList(cfg *Config, logger *zap.Logger) []*Category {
 	var categories []*Category
 
-	// Общий коллектор со своими настройками (см. initColly)
-	c := initColly()
+	c := initColly(cfg)
 
-	// OnHTML регистрирует колбэк: он будет вызван на КАЖДЫЙ HTML-элемент,
-	// который совпадает с CSS-селектором ".side_categories ul li ul li a".
-	// Этот селектор достаёт ссылки категорий из вложенных списков бокового меню.
+	// Селектор ссылок категорий
 	c.OnHTML(".side_categories ul li ul li a", func(e *colly.HTMLElement) {
-		// e.Attr("href") — значение атрибута href ссылки (относительный путь)
 		href := e.Attr("href")
-
-		// e.Text — текст внутри ссылки (название категории);
-		// TrimSpace убирает пробелы и переносы строк вокруг текста
 		name := strings.TrimSpace(e.Text)
-
-		// Добавляем категорию в слайс.
-		// AbsoluteURL достраивает полный URL из относительного пути
-		// на основе адреса текущей загруженной страницы
 		categories = append(categories, &Category{
 			Name: name,
 			Href: e.Request.AbsoluteURL(href),
 		})
 	})
 
-	// Visit скачивает страницу и запускает парсинг:
-	// Colly находит все совпавшие элементы и по очереди вызывает колбэк.
-	// Возвращаемую ошибку здесь игнорируем (а зря — см. «Замечания» ниже).
-	c.Visit("https://books.toscrape.com/")
+	// Обработка ошибок запроса
+	c.OnError(func(r *colly.Response, err error) {
+		logger.Error("Ошибка запроса категорий", zap.Error(err))
+	})
 
-	// К моменту возврата Visit уже завершился, слайс заполнен.
+	if err := c.Visit(cfg.Parser.BaseURL); err != nil {
+		logger.Error("Не удалось открыть главную страницу", zap.Error(err))
+	}
+
 	logger.Info("Категории получены", zap.Int("count", len(categories)))
 	return categories
 }
 
-// GetBookList загружает страницу категории и извлекает книги,
-// но не больше maxBooks. Возвращает слайс книг и ошибку.
-func GetBookList(url string, maxBooks int, logger *zap.Logger) ([]*Book, error) {
-	var books []*Book // накопитель книг
-	count := 0        // счётчик уже добавленных книг
+// GetBookList возвращает список книг в категории, ограниченный maxBooks
+func GetBookList(cfg *Config, url string, maxBooks int, logger *zap.Logger) ([]*Book, error) {
+	var books []*Book
+	count := 0
 
-	c := initColly()
+	c := initColly(cfg)
 
-	// Колбэк срабатывает на каждый <article class="product_pod"> —
-	// это карточка книги в каталоге
+	// Селектор блока книги
 	c.OnHTML("article.product_pod", func(e *colly.HTMLElement) {
-		// Лимитер: если уже набрали maxBooks книг — молча пропускаем
-		// все остальные карточки на странице
 		if count >= maxBooks {
 			return
 		}
 
-		// <h3 a title="..."> — атрибут title содержит ПОЛНОЕ название книги
-		// (текст самой ссылки часто обрезан из-за CSS-ограничения ширины)
 		title := e.ChildAttr("h3 a", "title")
-
-		// href ссылки — относительный путь до страницы книги
 		href := e.ChildAttr("h3 a", "href")
-
-		// Текст элемента с классом price_color — цена
 		price := e.ChildText(".price_color")
-
-		// Статус наличия: "In stock" или "Out of stock" (на этом сайте
-		// он лежит в <p class="instock availability"> или <p class="availability">)
 		availability := strings.TrimSpace(e.ChildText(".availability"))
 
-		// Рейтинг на сайте закодирован не текстом, а CSS-классом:
-		// <p class="star-rating Three"> означает 3 звезды.
-		// Берём весь атрибут class и отрезаем префикс "star-rating " —
-		// остаётся только слово "Three"
+		// Рейтинг достаём из класса: <p class="star-rating Three">
 		ratingClass := e.ChildAttr("p.star-rating", "class")
 		rating := strings.TrimPrefix(ratingClass, "star-rating ")
 
-		// Собираем структуру и кладём в слайс
 		books = append(books, &Book{
 			Title:        title,
 			Price:        price,
@@ -151,34 +175,178 @@ func GetBookList(url string, maxBooks int, logger *zap.Logger) ([]*Book, error) 
 			Rating:       rating,
 			URL:          e.Request.AbsoluteURL(href),
 		})
-
-		count++ // увеличиваем счётчик только после успешного добавления
+		count++
 	})
 
-	// Загружаем страницу категории (соблюдая лимит скорости из initColly)
-	c.Visit(url)
+	c.OnError(func(r *colly.Response, err error) {
+		logger.Error("Ошибка запроса категории", zap.String("url", url), zap.Error(err))
+	})
 
-	// Возвращаем книги; всегда nil в качестве ошибки —
-	// реальную ошибку Visit тут тоже не проверяют
+	if err := c.Visit(url); err != nil {
+		return nil, err
+	}
+
 	return books, nil
 }
 
-// initColly — фабрика коллекторов: единые настройки для всех запросов.
-// Используется и для парсинга категорий, и для парсинга книг.
-func initColly() *colly.Collector {
-	// AllowedDomains — «белый список» доменов: если на странице
-	// встретится ссылка на чужой сайт, Colly на неё не пойдёт.
-	// Это защита от случайного выхода за пределы целевого сайта.
-	c := colly.NewCollector(
-		colly.AllowedDomains("books.toscrape.com"),
+// RunParser — вся логика парсера: категории, книги, вывод результата
+func RunParser(cfg *Config, logger *zap.Logger) {
+	logger.Info("Конфигурация загружена",
+		zap.String("base_url", cfg.Parser.BaseURL),
+		zap.Int("max_books", cfg.Parser.MaxBooks),
+		zap.Int("delay_sec", cfg.Parser.DelaySec),
 	)
 
-	// Limit — ограничитель частоты запросов («вежливый» скрапинг).
-	c.Limit(&colly.LimitRule{
-		DomainGlob:  "books.toscrape.com", // правило действует для этого домена
-		Delay:       2 * time.Second,      // минимальная пауза между запросами — 2 секунды
-		RandomDelay: 1 * time.Second,      // плюс случайная добавка от 0 до 1 секунды
+	categories := GetCategoryList(cfg, logger)
+
+	for _, cat := range categories {
+		logger.Info("Парсинг категории", zap.String("category", cat.Name))
+
+		books, err := GetBookList(cfg, cat.Href, cfg.Parser.MaxBooks, logger)
+		if err != nil {
+			logger.Error("Ошибка при получении книг", zap.String("category", cat.Name), zap.Error(err))
+			continue
+		}
+
+		for _, b := range books {
+			fmt.Printf("Название: %s | Цена: %s | Наличие: %s | Рейтинг: %s | URL: %s\n",
+				b.Title, b.Price, b.Availability, b.Rating, b.URL)
+		}
+	}
+
+	logger.Info("Парсинг завершен")
+}
+
+// ---------- CLI ----------
+
+// Command описывает одну команду CLI
+type Command struct {
+	Name        string
+	Description string
+	Handler     func(args []string)
+}
+
+// CLI управляет набором команд
+type CLI struct {
+	commands map[string]*Command
+	order    []string // Порядок команд для справки
+	cfg      *Config  // Загруженный конфиг — доступен всем командам
+	logger   *zap.Logger
+}
+
+// NewCLI создает экземпляр CLI и регистрирует встроенные команды
+func NewCLI(logger *zap.Logger, cfg *Config) *CLI {
+	cli := &CLI{
+		commands: make(map[string]*Command),
+		cfg:      cfg,
+		logger:   logger,
+	}
+
+	// Команда "run" для запуска парсера
+	cli.RegisterCommand("run", "Запуск парсера", func(args []string) {
+		var configPath string
+		fs := flag.NewFlagSet("run", flag.ExitOnError)
+		fs.StringVar(&configPath, "config", "config/config.yaml", "Путь к файлу конфигурации")
+		_ = fs.Parse(args)
+
+		// Если путь передан явно — перезагружаем конфиг (удобно для тестов)
+		if configPath != "" && configPath != "config/config.yaml" {
+			newCfg, err := LoadConfig(configPath)
+			if err != nil {
+				logger.Error("Ошибка загрузки конфигурации", zap.Error(err))
+				return
+			}
+			cli.cfg = newCfg
+		}
+
+		RunParser(cli.cfg, logger)
 	})
 
-	return c
+	// Команда "config" — показать текущие параметры из первого кода
+	cli.RegisterCommand("config", "Показать параметры конфигурации", func(args []string) {
+		fmt.Printf("Database URL: %s\n", cli.cfg.Database.URL)
+		fmt.Printf("Worker Type: %d\n", cli.cfg.Worker.Type)
+		fmt.Printf("Max Recipes: %d\n", cli.cfg.Worker.MaxRecipes)
+		fmt.Printf("Timeout: %d\n", cli.cfg.Worker.Timeout)
+		fmt.Printf("Max Retries: %d\n", cli.cfg.Worker.MaxRetries)
+		fmt.Printf("Retry Interval: %d\n", cli.cfg.Worker.RetryInterval)
+	})
+
+	// Команда "help" для отображения списка команд
+	cli.RegisterCommand("help", "Вывод справки по командам", func(args []string) {
+		cli.PrintHelp()
+	})
+
+	// Команда "exit" для выхода
+	cli.RegisterCommand("exit", "Выход из программы", func(args []string) {
+		fmt.Println("Завершение работы.")
+		os.Exit(0)
+	})
+
+	return cli
+}
+
+// RegisterCommand добавляет новую команду
+func (c *CLI) RegisterCommand(name, description string, handler func(args []string)) {
+	c.commands[name] = &Command{Name: name, Description: description, Handler: handler}
+	c.order = append(c.order, name)
+}
+
+// PrintHelp выводит список доступных команд
+func (c *CLI) PrintHelp() {
+	fmt.Println("Доступные команды:")
+	for _, name := range c.order {
+		fmt.Printf("  %-8s — %s\n", c.commands[name].Name, c.commands[name].Description)
+	}
+	fmt.Println("\nПример: run -config=config/config.yaml")
+}
+
+// Run запускает интерактивный цикл: читает команды из stdin
+func (c *CLI) Run() {
+	fmt.Println("Введите команду (help — список команд):")
+	scanner := bufio.NewScanner(os.Stdin)
+	for {
+		fmt.Print("> ")
+		if !scanner.Scan() {
+			return // EOF (Ctrl+D) — выходим
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		parts := strings.Fields(line)
+		name, args := parts[0], parts[1:]
+
+		cmd, ok := c.commands[name]
+		if !ok {
+			fmt.Printf("Неизвестная команда: %s (help — список команд)\n", name)
+			continue
+		}
+		cmd.Handler(args)
+	}
+}
+
+// ---------- Точка входа ----------
+
+func main() {
+	// Загрузка конфигурации — как в первом коде
+	cfg, err := LoadConfig("config/config.yaml")
+	if err != nil {
+		log.Fatalf("Ошибка загрузки конфигурации: %v", err)
+	}
+
+	// Логгер zap
+	logger, _ := zap.NewDevelopment()
+	defer logger.Sync()
+
+	// Использование конфигурации — вывод параметров из первого кода
+	fmt.Printf("Database URL: %s\n", cfg.Database.URL)
+	fmt.Printf("Worker Type: %d\n", cfg.Worker.Type)
+	fmt.Printf("Max Recipes: %d\n", cfg.Worker.MaxRecipes)
+	fmt.Printf("Timeout: %d\n", cfg.Worker.Timeout)
+	fmt.Printf("Max Retries: %d\n", cfg.Worker.MaxRetries)
+	fmt.Printf("Retry Interval: %d\n", cfg.Worker.RetryInterval)
+
+	cli := NewCLI(logger, cfg)
+	cli.Run()
 }
