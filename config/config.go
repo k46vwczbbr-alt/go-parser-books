@@ -3,7 +3,6 @@ package config
 import (
 	"gopkg.in/yaml.v2"
 	"io/ioutil"
-	"log"
 )
 
 // Config описывает структуру конфигурационного файла

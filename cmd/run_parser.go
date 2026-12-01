@@ -1,94 +1,86 @@
 package cmd
 
 import (
-    "flag"
-    "log"
-    "time"
-
-    "github.com/k46vwczbbr-alt/go-parser-books/worker"
-    "go.uber.org/zap"
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+	"github.com/k46vwczbbr-alt/go-parser-books/config"
+	"github.com/k46vwczbbr-alt/go-parser-books/worker"
+	"go.uber.org/zap"
 )
 
-// parse запускает процесс парсинга в зависимости от параметров.
+// parse запускает контроллер задач и управляет процессом парсинга.
 func parse(parseType, maxRecipes, concurrency int) {
-    logger, err := zap.NewProduction()
-    if err != nil {
-        log.Fatalf("Не удалось инициализировать логгер: %v", err)
-    }
-    defer logger.Sync() // Синхронизация логов перед завершением работы
+	logger, err := zap.NewProduction()
+	if err != nil {
+		log.Fatalf("Не удалось инициализировать логгер: %v", err)
+	}
+	defer logger.Sync()
 
-    // Создание воркеров для категорий и рецептов
-    categoryWorker := worker.NewCategoryWorker(logger, time.Duration(30)*time.Second)
-    recipeWorker := worker.NewRecipeWorker(logger, maxRecipes, time.Duration(30)*time.Second)
+	// Загрузка конфигурации (если файл отсутствует, используем значения по умолчанию)
+	timeout := 30
+	if cfg, err := config.LoadConfig("config/config.yaml"); err == nil {
+		if cfg.Worker.Timeout > 0 {
+			timeout = cfg.Worker.Timeout
+		}
+		if maxRecipes == 0 && cfg.Worker.MaxRecipes > 0 {
+			maxRecipes = int(cfg.Worker.MaxRecipes)
+		}
+	}
 
-    switch parseType {
-    case 1:
-        logger.Info("Запуск полного парсинга...")
+	// Создание воркеров
+	categoryWorker := worker.NewCategoryWorker(logger, time.Duration(timeout)*time.Second)
+	recipeWorker := worker.NewRecipeWorker(logger, maxRecipes, time.Duration(timeout)*time.Second)
 
-        // Парсинг категорий
-        categories, err := categoryWorker.Start()
-        if err != nil {
-            logger.Error("Ошибка при парсинге категорий", zap.Error(err))
-            return
-        }
+	// Создание и запуск контроллера задач
+	taskController := worker.NewTaskController(categoryWorker, recipeWorker, logger)
+	go taskController.Start()
 
-        // Логирование найденных категорий и парсинг рецептов
-        for _, category := range categories {
-            logger.Info("Категория", zap.String("Name", category.Name), zap.String("Href", category.Href))
+	switch parseType {
+	case 1, 2:
+		logger.Info("Отправка задачи парсинга категорий в очередь...", zap.Int("parseType", parseType))
+		taskController.TaskQueue <- worker.Task{Type: "category"}
+	default:
+		logger.Error("Неверный тип парсинга. Используйте 1 для полного парсинга или 2 для парсинга только категорий.")
+		taskController.Stop()
+		return
+	}
 
-            // Парсинг рецептов в каждой категории
-            recipes, err := recipeWorker.Start(category)
-            if err != nil {
-                logger.Error("Ошибка при парсинге рецептов", zap.String("Category", category.Name), zap.Error(err))
-                continue
-            }
+	// Ожидание сигнала завершения (Ctrl+C)
+	stopChan := make(chan os.Signal, 1)
+	signal.Notify(stopChan, syscall.SIGINT, syscall.SIGTERM)
+	<-stopChan
 
-            // Логирование найденных рецептов
-            for _, recipe := range recipes {
-                logger.Info("Рецепт", zap.String("Name", recipe.Name), zap.String("Href", recipe.Href))
-            }
-        }
-    case 2:
-        logger.Info("Запуск парсинга категорий...")
-
-        categories, err := categoryWorker.Start()
-        if err != nil {
-            logger.Error("Ошибка при парсинге категорий", zap.Error(err))
-            return
-        }
-
-        // Логирование найденных категорий
-        for _, category := range categories {
-            logger.Info("Категория", zap.String("Name", category.Name), zap.String("Href", category.Href))
-        }
-    default:
-        logger.Error("Неверный тип парсинга. Используйте 1 для полного парсинга или 2 для парсинга только категорий.")
-    }
+	taskController.Stop()
+	logger.Info("Парсинг завершен.")
 }
 
 // RunParser запускает парсер с переданными аргументами.
 func RunParser(args []string) error {
-    var (
-        parseType   int // Тип парсинга (1 - полный, 2 - только категории)
-        maxRecipes  int // Количество рецептов для парсинга в каждой категории
-        concurrency int // Количество одновременных потоков (горутин)
-    )
+	var (
+		parseType   int
+		maxRecipes  int
+		concurrency int
+	)
 
-    fs := flag.NewFlagSet("run", flag.ExitOnError)
-    fs.IntVar(&parseType, "type", 1, "Тип парсинга: 1 - полный, 2 - только категории")
-    fs.IntVar(&maxRecipes, "recipes", 10, "Количество рецептов для каждой категории")
-    fs.IntVar(&concurrency, "concurrency", 5, "Количество одновременных потоков")
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	fs.IntVar(&parseType, "type", 1, "Тип парсинга: 1 - полный, 2 - только категории")
+	fs.IntVar(&maxRecipes, "recipes", 10, "Количество рецептов для каждой категории")
+	fs.IntVar(&concurrency, "concurrency", 5, "Количество одновременных потоков")
 
-    if err := fs.Parse(args); err != nil {
-        return err
-    }
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
-    log.Println("Запуск парсера с параметрами:")
-    log.Printf("Тип парсинга: %d\n", parseType)
-    log.Printf("Количество рецептов: %d\n", maxRecipes)
-    log.Printf("Количество одновременных потоков: %d\n", concurrency)
+	log.Println("Запуск парсера с параметрами:")
+	log.Printf("Тип парсинга: %d\n", parseType)
+	log.Printf("Количество рецептов: %d\n", maxRecipes)
+	log.Printf("Количество одновременных потоков: %d\n", concurrency)
 
-    parse(parseType, maxRecipes, concurrency)
+	parse(parseType, maxRecipes, concurrency)
 
-    return nil
+	return nil
 }
