@@ -1,79 +1,79 @@
-
 package worker
 
 import (
-    "github.com/gocolly/colly"
-    "go.uber.org/zap"
-    "time"
+	"time"
+
+	"github.com/gocolly/colly"
+	"go.uber.org/zap"
 )
 
 // Recipe хранит информацию о рецепте
 type Recipe struct {
-    Name string
-    Href string
+	Name string
+	Href string
 }
 
 // RecipeParser отвечает за логику парсинга рецептов
 type RecipeParser struct {
-    Collector *colly.Collector
-    Logger    *zap.Logger
-    maxRecipes int
-    timeout    time.Duration
+	Collector  *colly.Collector
+	Logger     *zap.Logger
+	maxRecipes int
+	timeout    time.Duration
 }
 
 // NewRecipeParser создает новый экземпляр RecipeParser
 func NewRecipeParser(logger *zap.Logger, maxRecipes int, timeout time.Duration) *RecipeParser {
-    return &RecipeParser{
-        Collector: colly.NewCollector(),
-        Logger:    logger,
-        maxRecipes: maxRecipes,
-        timeout:   timeout,
-    }
+	return &RecipeParser{
+		Collector:  colly.NewCollector(),
+		Logger:     logger,
+		maxRecipes: maxRecipes,
+		timeout:    timeout,
+	}
 }
 
 // ParseRecipes парсит рецепты для заданной категории
 func (p *RecipeParser) ParseRecipes(category Category) ([]Recipe, error) {
-    var recipes []Recipe
+	var recipes []Recipe
 
-    c := p.Collector.Clone()
-    c.OnHTML("article.product_pod h3 a", func(e *colly.HTMLElement) {
-        if len(recipes) >= p.maxRecipes {
-            return // Прерывание парсинга, если достигнут лимит книг
-        }
-        recipe := Recipe{
-            Name: e.Attr("title"),
-            Href: e.Attr("href"),
-        }
-        p.Logger.Info("Recipe found", zap.String("Name", recipe.Name))
-        recipes = append(recipes, recipe)
-    })
+	c := p.Collector.Clone()
+	c.OnHTML("article.product_pod h3 a", func(e *colly.HTMLElement) {
+		if len(recipes) >= p.maxRecipes {
+			return // Прерывание парсинга, если достигнут лимит книг
+		}
+		recipe := Recipe{
+			Name: e.Attr("title"),
+			Href: e.Attr("href"),
+		}
+		p.Logger.Info("Recipe found", zap.String("Name", recipe.Name))
+		recipes = append(recipes, recipe)
+	})
 
-    // URL для парсинга
-    err := c.Visit("https://books.toscrape.com/" + category.Href)
-    if err != nil {
-        return nil, err
-    }
+	// URL для парсинга
+	err := c.Visit("https://books.toscrape.com/" + category.Href)
+	if err != nil {
+		return nil, err
+	}
 
-    return recipes, nil
+	return recipes, nil
 }
 
 // RecipeWorker управляет парсингом рецептов
 type RecipeWorker struct {
-    Parser *RecipeParser
+	Parser *RecipeParser
 }
 
 // NewRecipeWorker создает новый экземпляр RecipeWorker
 func NewRecipeWorker(logger *zap.Logger, maxRecipes int, timeout time.Duration) *RecipeWorker {
-    parser := NewRecipeParser(logger, maxRecipes, timeout)
-    return &RecipeWorker{Parser: parser}
+	parser := NewRecipeParser(logger, maxRecipes, timeout)
+	return &RecipeWorker{Parser: parser}
 }
 
 // Start запускает воркер для парсинга рецептов
 func (w *RecipeWorker) Start(category Category) ([]Recipe, error) {
-    recipes, err := w.Parser.ParseRecipes(category)
-    if err != nil {
-        w.Parser.Logger.Error("Failed to parse recipes", zap.String("category", category.Name), zap.Error(err))
-        return nil, err
-    }
-    return recipes, nil
+	recipes, err := w.Parser.ParseRecipes(category)
+	if err != nil {
+		w.Parser.Logger.Error("Failed to parse recipes", zap.String("category", category.Name), zap.Error(err))
+		return nil, err
+	}
+	return recipes, nil
 }
