@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/signal"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/k46vwczbbr-alt/go-parser-books/config"
+	"github.com/k46vwczbbr-alt/go-parser-books/database"
 	"github.com/k46vwczbbr-alt/go-parser-books/worker"
 
 	"go.uber.org/zap"
@@ -28,6 +30,21 @@ func RunParser(args []string) error {
 		logger.Fatal("Ошибка загрузки конфигурации", zap.Error(err))
 	}
 
+	// Инициализация базы данных
+	// Инициализация базы данных
+	dbService, err := database.NewDBService(cfg.Database.URL)
+	if err != nil {
+		logger.Fatal("Ошибка подключения к базе данных", zap.Error(err))
+	}
+	defer dbService.Close()
+
+	ctx := context.Background()
+
+	// Создание таблиц, если их ещё нет
+	if err := dbService.CreateTables(ctx); err != nil {
+		logger.Fatal("Ошибка создания таблиц", zap.Error(err))
+	}
+
 	// Считывание параметров из конфигурации
 	timeout := cfg.Worker.Timeout
 	maxRecipes := cfg.Worker.MaxRecipes
@@ -39,8 +56,8 @@ func RunParser(args []string) error {
 	// Создание воркера для категорий с передачей лимитера в воркеры
 	categoryWorker := worker.NewCategoryWorker(logger, rps, time.Duration(timeout)*time.Second)
 
-	// Создание контроллера задач с пулом воркеров
-	taskController := worker.NewTaskController(categoryWorker, concurrency, logger, time.Duration(retryInterval)*time.Second, maxRetries)
+	// Создание контроллера задач с DI для работы с базой данных
+	taskController := worker.NewTaskController(categoryWorker, concurrency, logger, time.Duration(retryInterval)*time.Second, maxRetries, dbService)
 
 	// Запуск контроллера задач и пула воркеров
 	go taskController.Start(maxRecipes, rps, time.Duration(timeout)*time.Second)
@@ -52,6 +69,11 @@ func RunParser(args []string) error {
 	categories, err := categoryWorker.Start()
 	if err != nil {
 		logger.Fatal("Ошибка парсинга категорий", zap.Error(err))
+	}
+
+	// Сохранение категорий в базе данных
+	if err := dbService.SaveCategories(ctx, categories); err != nil {
+		logger.Fatal("Ошибка сохранения категорий", zap.Error(err))
 	}
 
 	// Добавление задач для парсинга рецептов в TaskQueue

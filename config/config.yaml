@@ -3,7 +3,8 @@ database:
   # Строка подключения к PostgreSQL.
   # Формат: postgres://<пользователь>:<пароль>@<хост>:<порт>/<имя_базы>?<параметры>
   # В продакшене не храните пароли в конфиге: используйте переменные окружения.
-  url: "postgres://user:password@localhost:5432/scraperdb?sslmode=disable"
+  url: "postgres://k46vwczbbr-alt:postgres@localhost:5432/parsedb?sslmode=disable"
+
 
 # Настройки воркера (фонового обработчика задач)
 worker:

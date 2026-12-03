@@ -33,6 +33,7 @@ func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.D
 }
 
 // ParseRecipes парсит книги для заданной категории
+// ParseRecipes парсит книги для заданной категории
 func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, error) {
 	var recipes []entity.Recipe
 
@@ -48,6 +49,7 @@ func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, 
 		if len(recipes) >= p.maxRecipes {
 			return // Прерывание парсинга, если достигнут лимит книг
 		}
+		// Название берём из атрибута title ссылки — это полный текст без обрезаний
 		name := e.ChildAttr("h3 a", "title")
 		if name == "" {
 			name = e.ChildText("h3 a")
@@ -56,6 +58,9 @@ func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, 
 			Name: name,
 			Href: e.Request.AbsoluteURL(e.ChildAttr("h3 a", "href")),
 		}
+
+		// Нормализация данных книги
+		recipe.Normalize()
 
 		// Валидация книги
 		if err := recipe.Validate(); err != nil {

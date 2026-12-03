@@ -40,12 +40,10 @@ func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration) *Cate
 func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
 	var categories []entity.Category
 
-	p.Limiter.TakeToken() // Запрашиваем токен перед выполнением запроса
-
 	p.Collector.OnHTML(".side_categories ul.nav-list li a", func(e *colly.HTMLElement) {
 		href := e.Attr("href")
 		if !strings.Contains(href, "catalogue/category/books/") {
-			return // пропускаем служебные ссылки: books_1 ("Books") и прочий мусор
+			return // пропускаем служебные ссылки вроде "Books" из шапки
 		}
 
 		// Текст ссылки вида "Travel  (107)" — убираем счётчик в скобках
@@ -58,6 +56,9 @@ func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
 			Name: name,
 			Href: e.Request.AbsoluteURL(href), // относительную ссылку делаем абсолютной
 		}
+
+		// Нормализация данных категории
+		category.Normalize()
 
 		// Валидация категории
 		if err := category.Validate(); err != nil {
