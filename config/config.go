@@ -1,8 +1,9 @@
 package config
 
 import (
-	"gopkg.in/yaml.v2"
 	"io/ioutil"
+
+	"gopkg.in/yaml.v2"
 )
 
 // Config описывает структуру конфигурационного файла
@@ -17,6 +18,7 @@ type Config struct {
 		Timeout       int `yaml:"timeout"`
 		MaxRetries    int `yaml:"maxRetries"`
 		RetryInterval int `yaml:"retryInterval"`
+		Concurrency   int `yaml:"concurrency"`
 	} `yaml:"worker"`
 }
 
