@@ -11,6 +11,7 @@ import (
 
 	"github.com/k46vwczbbr-alt/go-parser-books/config"
 	"github.com/k46vwczbbr-alt/go-parser-books/database"
+	"github.com/k46vwczbbr-alt/go-parser-books/entity"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/metrics"
 	"github.com/k46vwczbbr-alt/go-parser-books/worker"
@@ -86,23 +87,32 @@ func RunParser(args []string) error {
 	logger.Info("Adding category parsing task to the queue")
 
 	// Парсинг категорий
-	categories, err := categoryWorker.Start()
-	if err != nil {
-		logger.Fatal("Ошибка парсинга категорий", zap.Error(err))
-	}
+	// Создаем канал для категорий
+	categoryQueue := make(chan entity.Category)
 
-	// Отправка категорий на асинхронное сохранение
-	dbService.CategorySaveChan <- categories
-
-	// Добавление задач для парсинга рецептов в TaskQueue
-	for _, category := range categories {
-		logger.Info("Adding recipe parsing task for category", zap.String("category_name", category.Name))
-		taskController.TaskQueue <- worker.Task{
-			ID:       category.Name,
-			Type:     "recipe",
-			Category: &category,
+	// Запускаем парсинг категорий в отдельной горутине и передаем категории в канал
+	go func() {
+		err := categoryWorker.Start(categoryQueue) // Передаем канал в Start
+		if err != nil {
+			logger.Fatal("Ошибка парсинга категорий", zap.Error(err))
 		}
-	}
+	}()
+
+	// Обрабатываем категории: отправляем их на сохранение и добавляем задачи на парсинг рецептов
+	go func() {
+		for category := range categoryQueue {
+			// Отправляем категорию на асинхронное сохранение
+			dbService.CategorySaveChan <- []entity.Category{category}
+
+			// Добавляем задачу на парсинг рецептов
+			logger.Info("Adding recipe parsing task for category", zap.String("category_name", category.Name))
+			taskController.TaskQueue <- worker.Task{
+				ID:       category.Name,
+				Type:     "recipe",
+				Category: &category,
+			}
+		}
+	}()
 
 	// Обработка сигналов для корректной остановки воркеров
 	stopChan := make(chan os.Signal, 1)

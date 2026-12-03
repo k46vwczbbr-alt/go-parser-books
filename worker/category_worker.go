@@ -46,9 +46,8 @@ func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration, cache
 }
 
 // ParseCategories выполняет сбор всех категорий
-func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
-	var categories []entity.Category
-
+// ParseCategories выполняет сбор всех категорий и отправляет их в канал
+func (p *CategoryParser) ParseCategories(categoryQueue chan<- entity.Category) error {
 	p.Collector.OnHTML(".side_categories ul.nav-list li a", func(e *colly.HTMLElement) {
 		href := e.Attr("href")
 		if !strings.Contains(href, "catalogue/category/books/") {
@@ -85,16 +84,18 @@ func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
 		p.Cache.Set(name)
 
 		p.Logger.Info("Category found", zap.String("Name", category.Name))
-		categories = append(categories, category)
+
+		// Отправляем категорию в канал — дальше её подхватит потребитель
+		categoryQueue <- category
 	})
 
 	// URL для парсинга
 	err := p.Collector.Visit("https://books.toscrape.com/")
-	if err != nil {
-		return nil, err
-	}
 
-	return categories, nil
+	// Закрываем канал после завершения парсинга — потребители выйдут из range
+	close(categoryQueue)
+
+	return err
 }
 
 // CategoryWorker управляет парсингом категорий
@@ -108,12 +109,12 @@ func NewCategoryWorker(logger *zap.Logger, rps int, timeout time.Duration, cache
 	return &CategoryWorker{Parser: parser}
 }
 
-// Start запускает воркер для парсинга категорий
-func (w *CategoryWorker) Start() ([]entity.Category, error) {
-	categories, err := w.Parser.ParseCategories()
+// Start запускает воркер для парсинга категорий и отправляет их в канал
+func (w *CategoryWorker) Start(categoryQueue chan<- entity.Category) error {
+	err := w.Parser.ParseCategories(categoryQueue)
 	if err != nil {
 		w.Parser.Logger.Error("Failed to parse categories", zap.Error(err))
-		return nil, err
+		return err
 	}
-	return categories, nil
+	return nil
 }
