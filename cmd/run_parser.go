@@ -10,6 +10,7 @@ import (
 
 	"github.com/k46vwczbbr-alt/go-parser-books/config"
 	"github.com/k46vwczbbr-alt/go-parser-books/database"
+	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
 	"github.com/k46vwczbbr-alt/go-parser-books/worker"
 
 	"go.uber.org/zap"
@@ -52,8 +53,11 @@ func RunParser(args []string) error {
 	concurrency := cfg.Worker.Concurrency
 	rps := cfg.Worker.RPS
 
-	// Создание воркера для категорий с передачей лимитера в воркеры
-	categoryWorker := worker.NewCategoryWorker(logger, rps, time.Duration(timeout)*time.Second)
+	// Создание кеша
+	memoryCache := cache.NewMemoryCache()
+
+	// Создание воркера для категорий с передачей лимитера и кеша
+	categoryWorker := worker.NewCategoryWorker(logger, rps, time.Duration(timeout)*time.Second, memoryCache)
 
 	// Создание контроллера задач с DI для работы с базой данных
 	taskController := worker.NewTaskController(categoryWorker, concurrency, logger, time.Duration(retryInterval)*time.Second, maxRetries, dbService)

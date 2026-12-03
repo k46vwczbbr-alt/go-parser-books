@@ -6,6 +6,7 @@ import (
 
 	"github.com/gocolly/colly"
 	"github.com/k46vwczbbr-alt/go-parser-books/entity"
+	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
 	"go.uber.org/zap"
 )
 
@@ -20,10 +21,11 @@ type CategoryParser struct {
 	Logger    *zap.Logger
 	Limiter   *RateLimiter
 	timeout   time.Duration
+	Cache     *cache.MemoryCache
 }
 
 // NewCategoryParser создает новый экземпляр CategoryParser
-func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration) *CategoryParser {
+func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration, cache *cache.MemoryCache) *CategoryParser {
 	collector := colly.NewCollector()
 	collector.SetRequestTimeout(timeout) // сетевые сбои превращаем в ошибки, а не в молчаливое зависание
 	collector.IgnoreRobotsTxt = true
@@ -33,6 +35,7 @@ func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration) *Cate
 		Logger:    logger,
 		Limiter:   NewRateLimiter(rps),
 		timeout:   timeout,
+		Cache:     cache,
 	}
 }
 
@@ -52,6 +55,12 @@ func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
 			name = strings.TrimSpace(name[:idx])
 		}
 
+		// Проверка через кеш, была ли категория уже обработана
+		if p.Cache.Exists(name) {
+			p.Logger.Info("Category already cached, skipping", zap.String("Name", name))
+			return
+		}
+
 		category := entity.Category{
 			Name: name,
 			Href: e.Request.AbsoluteURL(href), // относительную ссылку делаем абсолютной
@@ -65,6 +74,9 @@ func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
 			p.Logger.Error("Invalid category data", zap.Error(err))
 			return
 		}
+
+		// Добавление в кеш
+		p.Cache.Set(name)
 
 		p.Logger.Info("Category found", zap.String("Name", category.Name))
 		categories = append(categories, category)
@@ -85,8 +97,8 @@ type CategoryWorker struct {
 }
 
 // NewCategoryWorker создает новый экземпляр CategoryWorker
-func NewCategoryWorker(logger *zap.Logger, rps int, timeout time.Duration) *CategoryWorker {
-	parser := NewCategoryParser(logger, rps, timeout)
+func NewCategoryWorker(logger *zap.Logger, rps int, timeout time.Duration, cache *cache.MemoryCache) *CategoryWorker {
+	parser := NewCategoryParser(logger, rps, timeout, cache)
 	return &CategoryWorker{Parser: parser}
 }
 
