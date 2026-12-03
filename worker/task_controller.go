@@ -51,6 +51,8 @@ type TaskController struct {
 
 	wg        sync.WaitGroup
 	DBService *database.DBService // DI для работы с базой данных
+
+	stopped bool
 }
 
 // NewTaskController создает новый экземпляр TaskController
@@ -70,7 +72,6 @@ func NewTaskController(categoryWorker *CategoryWorker, workersCount int, logger 
 		maxRetries:    maxRetries,
 		DBService:     dbService,
 	}
-
 }
 
 // InitWorkerPool инициализирует пул воркеров
@@ -81,7 +82,12 @@ func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.D
 	for i := 0; i < tc.WorkersCount; i++ {
 		worker := NewRecipeWorker(tc.Logger, maxRecipes, rps, timeout)
 		tc.RecipeWorkers = append(tc.RecipeWorkers, worker)
-		go worker.ProcessTasks(tc.TaskQueue, tc.ResultQueue)
+
+		tc.wg.Add(1)
+		go func() {
+			defer tc.wg.Done()
+			worker.ProcessTasks(tc.TaskQueue, tc.ResultQueue)
+		}()
 	}
 
 	tc.Logger.Info("Worker pool initialized", zap.Int("workers_count", tc.WorkersCount))
@@ -90,14 +96,28 @@ func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.D
 // Start запускает контроллер задач для обработки всех задач из очереди
 func (tc *TaskController) Start(maxRecipes int, rps int, timeout time.Duration) {
 	tc.InitWorkerPool(maxRecipes, rps, timeout)
-	go tc.ProcessResults()
+
+	tc.wg.Add(1)
+	go func() {
+		defer tc.wg.Done()
+		tc.ProcessResults()
+	}()
 }
 
 // Stop завершает работу контроллера задач
 func (tc *TaskController) Stop() {
+	if tc.stopped {
+		return // защита от повторного вызова
+	}
+	tc.stopped = true
+
+	// Закрываем каналы: воркеры завершат циклы после опустошения очередей
 	close(tc.TaskQueue)
 	close(tc.ResultQueue)
-	tc.wg.Done()
+
+	// Ждём, пока все горутины закончат работу. Done() здесь не нужен —
+	// его вызывают сами горутины через defer
+	tc.wg.Wait()
 }
 
 // ProcessResults обрабатывает результаты из канала ResultQueue и сохраняет их в базу данных

@@ -31,7 +31,6 @@ func RunParser(args []string) error {
 	}
 
 	// Инициализация базы данных
-	// Инициализация базы данных
 	dbService, err := database.NewDBService(cfg.Database.URL)
 	if err != nil {
 		logger.Fatal("Ошибка подключения к базе данных", zap.Error(err))
@@ -71,10 +70,8 @@ func RunParser(args []string) error {
 		logger.Fatal("Ошибка парсинга категорий", zap.Error(err))
 	}
 
-	// Сохранение категорий в базе данных
-	if err := dbService.SaveCategories(ctx, categories); err != nil {
-		logger.Fatal("Ошибка сохранения категорий", zap.Error(err))
-	}
+	// Отправка категорий на асинхронное сохранение
+	dbService.CategorySaveChan <- categories
 
 	// Добавление задач для парсинга рецептов в TaskQueue
 	for _, category := range categories {
@@ -95,6 +92,11 @@ func RunParser(args []string) error {
 
 	// Остановка контроллера задач
 	taskController.Stop()
+
+	// Закрытие каналов асинхронного сохранения
+	close(dbService.CategorySaveChan)
+	close(dbService.RecipeSaveChan)
+
 	logger.Info("Парсинг завершен.")
 	return nil
 }

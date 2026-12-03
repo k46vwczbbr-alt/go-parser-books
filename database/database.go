@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"log"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/k46vwczbbr-alt/go-parser-books/entity"
@@ -9,7 +10,29 @@ import (
 
 // DBService предоставляет доступ к методам работы с базой данных
 type DBService struct {
-	Pool *pgxpool.Pool
+	Pool             *pgxpool.Pool
+	CategorySaveChan chan []entity.Category
+	RecipeSaveChan   chan []entity.Recipe
+}
+
+// NewDBService инициализирует соединение с базой данных PostgreSQL и каналы для асинхронного сохранения данных
+func NewDBService(connString string) (*DBService, error) {
+	pool, err := pgxpool.New(context.Background(), connString)
+	if err != nil {
+		return nil, err
+	}
+
+	service := &DBService{
+		Pool:             pool,
+		CategorySaveChan: make(chan []entity.Category, 10),
+		RecipeSaveChan:   make(chan []entity.Recipe, 10),
+	}
+
+	// Запуск горутин для асинхронного сохранения данных
+	go service.saveCategoriesWorker()
+	go service.saveRecipesWorker()
+
+	return service, nil
 }
 
 // Close закрывает соединение с базой данных
@@ -19,13 +42,24 @@ func (db *DBService) Close() {
 	}
 }
 
-// NewDBService инициализирует соединение с базой данных PostgreSQL и возвращает сервис базы данных
-func NewDBService(connString string) (*DBService, error) {
-	pool, err := pgxpool.New(context.Background(), connString)
-	if err != nil {
-		return nil, err
+// saveCategoriesWorker - воркер для асинхронного сохранения категорий
+func (db *DBService) saveCategoriesWorker() {
+	for categories := range db.CategorySaveChan {
+		ctx := context.Background()
+		if err := db.SaveCategories(ctx, categories); err != nil {
+			log.Printf("Failed to save categories: %v", err)
+		}
 	}
-	return &DBService{Pool: pool}, nil
+}
+
+// saveRecipesWorker - воркер для асинхронного сохранения рецептов
+func (db *DBService) saveRecipesWorker() {
+	for recipes := range db.RecipeSaveChan {
+		ctx := context.Background()
+		if err := db.SaveRecipes(ctx, recipes); err != nil {
+			log.Printf("Failed to save recipes: %v", err)
+		}
+	}
 }
 
 // SaveCategories сохраняет список категорий в базу данных
@@ -37,7 +71,8 @@ func (db *DBService) SaveCategories(ctx context.Context, categories []entity.Cat
 	defer tx.Rollback(ctx)
 
 	for _, category := range categories {
-		_, err = tx.Exec(ctx, "INSERT INTO categories (name, href) VALUES ($1, $2)", category.Name, category.Href)
+		_, err = tx.Exec(ctx, "INSERT INTO categories (name, href) VALUES ($1, $2) ON CONFLICT (href) DO NOTHING", category.Name, category.Href)
+
 		if err != nil {
 			return err
 		}
@@ -55,7 +90,8 @@ func (db *DBService) SaveRecipes(ctx context.Context, recipes []entity.Recipe) e
 	defer tx.Rollback(ctx)
 
 	for _, recipe := range recipes {
-		_, err = tx.Exec(ctx, "INSERT INTO recipes (name, href) VALUES ($1, $2)", recipe.Name, recipe.Href)
+		_, err = tx.Exec(ctx, "INSERT INTO recipes (name, href) VALUES ($1, $2) ON CONFLICT (href) DO NOTHING", recipe.Name, recipe.Href)
+
 		if err != nil {
 			return err
 		}
