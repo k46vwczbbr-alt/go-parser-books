@@ -98,36 +98,57 @@ func RunParser(args []string) error {
 		}
 	}()
 
-	// Обрабатываем категории: отправляем их на сохранение и добавляем задачи на парсинг рецептов
+	// Канал завершения: закрывается, когда весь парсинг закончился
+	finished := make(chan struct{})
+
+	// Обрабатываем категории: отправляем их на сохранение и добавляем задачи на парсинг рецептов.
+	// Эта горутина — единственный отправитель в TaskQueue,
+	// поэтому именно она закрывает канал (это безопасно).
 	go func() {
+		defer func() {
+			close(taskController.TaskQueue) // воркеры выходят из range
+			taskController.Finish()         // дожидаемся сохранения всех результатов
+
+			close(dbService.CategorySaveChan)
+			close(dbService.RecipeSaveChan)
+
+			logger.Info("Парсинг завершен.")
+			close(finished)
+		}()
+
 		for category := range categoryQueue {
+			// Остановка по Ctrl+C: перестаём наполнять очередь
+			select {
+			case <-taskController.Done():
+				return
+			default:
+			}
+
 			// Отправляем категорию на асинхронное сохранение
 			dbService.CategorySaveChan <- []entity.Category{category}
 
 			// Добавляем задачу на парсинг рецептов
 			logger.Info("Adding recipe parsing task for category", zap.String("category_name", category.Name))
-			taskController.TaskQueue <- worker.Task{
+			taskController.Submit(worker.Task{
 				ID:       category.Name,
 				Type:     "recipe",
 				Category: &category,
-			}
+			})
 		}
 	}()
 
-	// Обработка сигналов для корректной остановки воркеров
+	// Ctrl+C только сигналит — всю последовательность завершения
+	// выполняет горутина с категориями
 	stopChan := make(chan os.Signal, 1)
 	signal.Notify(stopChan, syscall.SIGINT, syscall.SIGTERM)
 
-	// Ожидание сигнала остановки
-	<-stopChan
+	go func() {
+		<-stopChan
+		logger.Info("Получен сигнал остановки, завершаю работу")
+		taskController.Stop()
+	}()
 
-	// Остановка контроллера задач
-	taskController.Stop()
-
-	// Закрытие каналов асинхронного сохранения
-	close(dbService.CategorySaveChan)
-	close(dbService.RecipeSaveChan)
-
-	logger.Info("Парсинг завершен.")
+	// Ждём естественного (или сигнального) завершения
+	<-finished
 	return nil
 }

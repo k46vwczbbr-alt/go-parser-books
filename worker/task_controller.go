@@ -49,8 +49,13 @@ type TaskController struct {
 	retryInterval time.Duration
 	maxRetries    int
 
-	wg        sync.WaitGroup
-	DBService *database.DBService // DI для работы с базой данных
+	workersWg sync.WaitGroup // горутины воркеров
+	resultsWg sync.WaitGroup // горутина ProcessResults
+	pending   sync.WaitGroup // отправленные, но ещё не сохранённые задачи
+
+	done chan struct{} // закрывается в Stop(): сигнал, что новых задач не будет
+
+	DBService *database.DBService
 
 	stopped bool
 }
@@ -71,7 +76,16 @@ func NewTaskController(categoryWorker *CategoryWorker, workersCount int, logger 
 		retryInterval: retryInterval,
 		maxRetries:    maxRetries,
 		DBService:     dbService,
+		done:          make(chan struct{}),
 	}
+}
+
+// WaitForRecipes ожидает достижения целевого количества обработанных рецептов
+func (tc *TaskController) WaitForRecipes(worker *RecipeWorker, targetCount int) {
+	worker.WaitForProcessedCount(targetCount)
+	tc.Logger.Info("Достигнуто целевое количество обработанных рецептов",
+		zap.Int("target", targetCount),
+		zap.Int("count", worker.GetProcessedCount()))
 }
 
 // InitWorkerPool инициализирует пул воркеров
@@ -83,9 +97,9 @@ func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.D
 		worker := NewRecipeWorker(tc.Logger, maxRecipes, rps, timeout)
 		tc.RecipeWorkers = append(tc.RecipeWorkers, worker)
 
-		tc.wg.Add(1)
+		tc.workersWg.Add(1)
 		go func() {
-			defer tc.wg.Done()
+			defer tc.workersWg.Done()
 			worker.ProcessTasks(tc.TaskQueue, tc.ResultQueue)
 		}()
 	}
@@ -97,27 +111,51 @@ func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.D
 func (tc *TaskController) Start(maxRecipes int, rps int, timeout time.Duration) {
 	tc.InitWorkerPool(maxRecipes, rps, timeout)
 
-	tc.wg.Add(1)
+	tc.resultsWg.Add(1)
 	go func() {
-		defer tc.wg.Done()
+		defer tc.resultsWg.Done()
 		tc.ProcessResults()
 	}()
 }
 
-// Stop завершает работу контроллера задач
+// Done возвращает канал завершения: закрывается после Stop()
+func (tc *TaskController) Done() <-chan struct{} {
+	return tc.done
+}
+
+// Submit отправляет задачу в очередь. Возвращает false, если контроллер остановлен.
+func (tc *TaskController) Submit(task Task) bool {
+	select {
+	case <-tc.done:
+		return false
+	default:
+	}
+	select {
+	case <-tc.done:
+		return false
+	case tc.TaskQueue <- task:
+		tc.pending.Add(1)
+		return true
+	}
+}
+
+// Stop сигнализирует об остановке (например, по Ctrl+C).
+// Каналы закрывает тот, кто их наполняет, после чего вызывает Finish().
 func (tc *TaskController) Stop() {
 	if tc.stopped {
-		return // защита от повторного вызова
+		return
 	}
 	tc.stopped = true
+	close(tc.done)
+}
 
-	// Закрываем каналы: воркеры завершат циклы после опустошения очередей
-	close(tc.TaskQueue)
+// Finish дожидается полного завершения работы.
+// Вызывается ПОСЛЕ close(TaskQueue) тем, кто наполнял очередь.
+func (tc *TaskController) Finish() {
+	tc.pending.Wait()   // все отправленные задачи дали сохранённый результат
+	tc.workersWg.Wait() // воркеры вышли (TaskQueue уже закрыт)
 	close(tc.ResultQueue)
-
-	// Ждём, пока все горутины закончат работу. Done() здесь не нужен —
-	// его вызывают сами горутины через defer
-	tc.wg.Wait()
+	tc.resultsWg.Wait() // ProcessResults дочитал буфер и сохранил всё
 }
 
 // ProcessResults обрабатывает результаты из канала ResultQueue и сохраняет их в базу данных
@@ -133,5 +171,8 @@ func (tc *TaskController) ProcessResults() {
 		} else {
 			tc.Logger.Info("Recipes saved successfully", zap.String("task_id", result.TaskID))
 		}
+
+		// Задача полностью обработана и результат сохранён — снимаем счётчик
+		tc.pending.Done()
 	}
 }

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"sync"
 	"time"
 
 	"github.com/gocolly/colly"
@@ -17,14 +18,28 @@ type RecipeParser struct {
 	timeout    time.Duration
 }
 
+// NewRecipeWorker создает новый экземпляр RecipeWorker
+func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeWorker {
+	rwMutex := &sync.RWMutex{}
+	return &RecipeWorker{
+		Parser:    NewRecipeParser(logger, maxRecipes, rps, timeout),
+		DataMutex: rwMutex,
+		Cond:      sync.NewCond(rwMutex),
+	}
+}
+
+// RecipeWorker управляет парсингом книг с использованием sync.RWMutex и sync.Cond
+type RecipeWorker struct {
+	Parser         *RecipeParser
+	ProcessedCount int           // общий счётчик обработанных рецептов
+	DataMutex      *sync.RWMutex // блокировка для чтения/записи счётчика
+	Cond           *sync.Cond    // условная переменная для ожидания цели
+}
+
 // NewRecipeParser создает новый экземпляр RecipeParser
 func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeParser {
-	collector := colly.NewCollector()
-	collector.SetRequestTimeout(timeout) // сетевые сбои превращаем в ошибки, а не в молчаливое зависание
-	collector.IgnoreRobotsTxt = true
-
 	return &RecipeParser{
-		Collector:  collector,
+		Collector:  colly.NewCollector(),
 		Logger:     logger,
 		Limiter:    NewRateLimiter(rps),
 		maxRecipes: maxRecipes,
@@ -33,15 +48,15 @@ func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.D
 }
 
 // ParseRecipes парсит книги для заданной категории
-// ParseRecipes парсит книги для заданной категории
 func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, error) {
 	var recipes []entity.Recipe
 
 	p.Limiter.TakeToken() // Ограничение скорости запросов
 
-	// Свежий коллектор на каждый вызов: обработчики OnHTML накапливаются
-	// на базовом коллекторе, и книги начинали бы дублироваться
-	collector := p.Collector.Clone()
+	// Свежий коллектор на каждый вызов. Clone в colly v1.2.0 разделяет
+	// внутреннее состояние между копиями (срезы обработчиков, карту
+	// посещённых URL) — при параллельной работе воркеров это даёт гонку.
+	collector := colly.NewCollector()
 	collector.SetRequestTimeout(p.timeout)
 	collector.IgnoreRobotsTxt = true
 
@@ -80,18 +95,8 @@ func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, 
 	return recipes, nil
 }
 
-// RecipeWorker управляет парсингом книг
-type RecipeWorker struct {
-	Parser *RecipeParser
-}
-
-// NewRecipeWorker создает новый экземпляр RecipeWorker
-func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeWorker {
-	parser := NewRecipeParser(logger, maxRecipes, rps, timeout)
-	return &RecipeWorker{Parser: parser}
-}
-
-// ProcessTasks запускает воркер для обработки задач из канала TaskQueue и отправки результатов в ResultQueue
+// ProcessTasks запускает воркер для обработки задач из канала TaskQueue
+// и отправки результатов в ResultQueue
 func (w *RecipeWorker) ProcessTasks(taskQueue chan Task, resultQueue chan Result) {
 	for task := range taskQueue {
 		if task.Type == "recipe" && task.Category != nil {
@@ -101,11 +106,38 @@ func (w *RecipeWorker) ProcessTasks(taskQueue chan Task, resultQueue chan Result
 				continue
 			}
 
+			// Обновляем счётчик обработанных рецептов безопасно
+			w.IncrementProcessedCount(len(recipes))
+
 			// Отправляем результаты в канал
 			resultQueue <- Result{
 				TaskID:  task.ID,
 				Recipes: recipes,
 			}
 		}
+	}
+}
+
+// GetProcessedCount безопасно возвращает количество обработанных рецептов
+func (w *RecipeWorker) GetProcessedCount() int {
+	w.DataMutex.RLock() // читателей может быть много одновременно
+	defer w.DataMutex.RUnlock()
+	return w.ProcessedCount
+}
+
+// IncrementProcessedCount увеличивает счетчик и будит ожидающих
+func (w *RecipeWorker) IncrementProcessedCount(count int) {
+	w.DataMutex.Lock() // записчик всегда один
+	defer w.DataMutex.Unlock()
+	w.ProcessedCount += count
+	w.Cond.Signal() // сообщаем горутинам в WaitForProcessedCount, что данные обновились
+}
+
+// WaitForProcessedCount блокирует горутину, пока счётчик не достигнет target
+func (w *RecipeWorker) WaitForProcessedCount(target int) {
+	w.DataMutex.Lock()
+	defer w.DataMutex.Unlock()
+	for w.ProcessedCount < target {
+		w.Cond.Wait() // отпускает блокировку и засыпает до очередного Signal
 	}
 }
