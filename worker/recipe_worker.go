@@ -17,39 +17,52 @@ type Recipe struct {
 type RecipeParser struct {
 	Collector  *colly.Collector
 	Logger     *zap.Logger
+	Limiter    *RateLimiter // Добавляем лимитер в воркер
 	maxRecipes int
 	timeout    time.Duration
 }
 
 // NewRecipeParser создает новый экземпляр RecipeParser
-func NewRecipeParser(logger *zap.Logger, maxRecipes int, timeout time.Duration) *RecipeParser {
+func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeParser {
 	return &RecipeParser{
 		Collector:  colly.NewCollector(),
 		Logger:     logger,
+		Limiter:    NewRateLimiter(rps), // Инициализируем лимитер
 		maxRecipes: maxRecipes,
 		timeout:    timeout,
 	}
 }
 
 // ParseRecipes парсит рецепты для заданной категории
+// ParseRecipes парсит книги для заданной категории
 func (p *RecipeParser) ParseRecipes(category Category) ([]Recipe, error) {
 	var recipes []Recipe
 
-	c := p.Collector.Clone()
-	c.OnHTML("article.product_pod h3 a", func(e *colly.HTMLElement) {
+	p.Limiter.TakeToken() // Запрашиваем токен перед выполнением запроса
+
+	// Свежий коллектор на каждый вызов, чтобы обработчики не накапливались
+	collector := p.Collector.Clone()
+	collector.SetRequestTimeout(p.timeout)
+	collector.IgnoreRobotsTxt = true
+
+	collector.OnHTML("article.product_pod", func(e *colly.HTMLElement) {
 		if len(recipes) >= p.maxRecipes {
-			return // Прерывание парсинга, если достигнут лимит книг
+			return // Прерывание парсинга, если достигнут лимит
+		}
+		name := e.ChildAttr("h3 a", "title")
+		if name == "" {
+			name = e.ChildText("h3 a")
 		}
 		recipe := Recipe{
-			Name: e.Attr("title"),
-			Href: e.Attr("href"),
+			Name: name,
+			Href: e.Request.AbsoluteURL(e.ChildAttr("h3 a", "href")),
 		}
 		p.Logger.Info("Recipe found", zap.String("Name", recipe.Name))
 		recipes = append(recipes, recipe)
 	})
 
-	// URL для парсинга
-	err := c.Visit("https://books.toscrape.com/" + category.Href)
+	// URL для парсинга — Href уже абсолютный
+	err := collector.Visit(category.Href)
 	if err != nil {
 		return nil, err
 	}
@@ -63,8 +76,8 @@ type RecipeWorker struct {
 }
 
 // NewRecipeWorker создает новый экземпляр RecipeWorker
-func NewRecipeWorker(logger *zap.Logger, maxRecipes int, timeout time.Duration) *RecipeWorker {
-	parser := NewRecipeParser(logger, maxRecipes, timeout)
+func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeWorker {
+	parser := NewRecipeParser(logger, maxRecipes, rps, timeout)
 	return &RecipeWorker{Parser: parser}
 }
 

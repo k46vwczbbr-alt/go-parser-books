@@ -68,13 +68,13 @@ func NewTaskController(categoryWorker *CategoryWorker, workersCount int, logger 
 }
 
 // InitWorkerPool инициализирует пул воркеров
-func (tc *TaskController) InitWorkerPool(maxRecipes int, timeout time.Duration) {
-	// Создаем воркеры и добавляем их в пул
+func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.Duration) {
+	if tc.WorkersCount <= 0 {
+		tc.WorkersCount = 1
+	}
 	for i := 0; i < tc.WorkersCount; i++ {
-		worker := NewRecipeWorker(tc.Logger, maxRecipes, timeout)
+		worker := NewRecipeWorker(tc.Logger, maxRecipes, rps, timeout)
 		tc.RecipeWorkers = append(tc.RecipeWorkers, worker)
-
-		// Запускаем каждого воркера в отдельной горутине
 		go worker.ProcessTasks(tc.TaskQueue, tc.ResultQueue)
 	}
 
@@ -82,11 +82,8 @@ func (tc *TaskController) InitWorkerPool(maxRecipes int, timeout time.Duration) 
 }
 
 // Start запускает контроллер задач для обработки всех задач из очереди
-func (tc *TaskController) Start(maxRecipes int, timeout time.Duration) {
-	// Инициализация пула воркеров
-	tc.InitWorkerPool(maxRecipes, timeout)
-
-	// Запуск обработки результатов
+func (tc *TaskController) Start(maxRecipes int, rps int, timeout time.Duration) {
+	tc.InitWorkerPool(maxRecipes, rps, timeout)
 	go tc.ProcessResults()
 }
 
