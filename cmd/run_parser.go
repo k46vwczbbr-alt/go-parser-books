@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -11,10 +12,20 @@ import (
 	"github.com/k46vwczbbr-alt/go-parser-books/config"
 	"github.com/k46vwczbbr-alt/go-parser-books/database"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
+	"github.com/k46vwczbbr-alt/go-parser-books/pkg/metrics"
 	"github.com/k46vwczbbr-alt/go-parser-books/worker"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"go.uber.org/zap"
 )
+
+// startMetricsServer запускает HTTP-сервер с эндпоинтом /metrics для Prometheus
+func startMetricsServer() {
+	http.Handle("/metrics", promhttp.Handler())
+	if err := http.ListenAndServe(":2112", nil); err != nil {
+		log.Printf("Metrics server stopped: %v", err)
+	}
+}
 
 // RunParser запускает контроллер задач и управляет процессом парсинга
 func RunParser(args []string) error {
@@ -24,6 +35,12 @@ func RunParser(args []string) error {
 		log.Fatalf("Не удалось инициализировать логгер: %v", err)
 	}
 	defer logger.Sync()
+
+	// Инициализация метрик
+	metrics.Init()
+
+	// Запуск HTTP-сервера для экспорта метрик
+	go startMetricsServer()
 
 	// Загрузка конфигурации
 	cfg, err := config.LoadConfig("config/config.yaml")

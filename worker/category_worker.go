@@ -7,6 +7,7 @@ import (
 	"github.com/gocolly/colly"
 	"github.com/k46vwczbbr-alt/go-parser-books/entity"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
+	"github.com/k46vwczbbr-alt/go-parser-books/pkg/metrics"
 	"go.uber.org/zap"
 )
 
@@ -29,6 +30,11 @@ func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration, cache
 	collector := colly.NewCollector()
 	collector.SetRequestTimeout(timeout) // сетевые сбои превращаем в ошибки, а не в молчаливое зависание
 	collector.IgnoreRobotsTxt = true
+
+	// Подсчёт запросов для метрик
+	collector.OnRequest(func(r *colly.Request) {
+		metrics.RequestCounter.Inc()
+	})
 
 	return &CategoryParser{
 		Collector: collector,
