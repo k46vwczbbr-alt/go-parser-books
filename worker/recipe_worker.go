@@ -4,64 +4,69 @@ import (
 	"time"
 
 	"github.com/gocolly/colly"
+	"github.com/k46vwczbbr-alt/go-parser-books/entity"
 	"go.uber.org/zap"
 )
 
-// Recipe хранит информацию о рецепте
-type Recipe struct {
-	Name string
-	Href string
-}
-
-// RecipeParser отвечает за логику парсинга рецептов
+// RecipeParser отвечает за логику парсинга книг по категориям
 type RecipeParser struct {
 	Collector  *colly.Collector
 	Logger     *zap.Logger
-	Limiter    *RateLimiter // Добавляем лимитер в воркер
+	Limiter    *RateLimiter
 	maxRecipes int
 	timeout    time.Duration
 }
 
 // NewRecipeParser создает новый экземпляр RecipeParser
 func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeParser {
+	collector := colly.NewCollector()
+	collector.SetRequestTimeout(timeout) // сетевые сбои превращаем в ошибки, а не в молчаливое зависание
+	collector.IgnoreRobotsTxt = true
+
 	return &RecipeParser{
-		Collector:  colly.NewCollector(),
+		Collector:  collector,
 		Logger:     logger,
-		Limiter:    NewRateLimiter(rps), // Инициализируем лимитер
+		Limiter:    NewRateLimiter(rps),
 		maxRecipes: maxRecipes,
 		timeout:    timeout,
 	}
 }
 
-// ParseRecipes парсит рецепты для заданной категории
 // ParseRecipes парсит книги для заданной категории
-func (p *RecipeParser) ParseRecipes(category Category) ([]Recipe, error) {
-	var recipes []Recipe
+func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, error) {
+	var recipes []entity.Recipe
 
-	p.Limiter.TakeToken() // Запрашиваем токен перед выполнением запроса
+	p.Limiter.TakeToken() // Ограничение скорости запросов
 
-	// Свежий коллектор на каждый вызов, чтобы обработчики не накапливались
+	// Свежий коллектор на каждый вызов: обработчики OnHTML накапливаются
+	// на базовом коллекторе, и книги начинали бы дублироваться
 	collector := p.Collector.Clone()
 	collector.SetRequestTimeout(p.timeout)
 	collector.IgnoreRobotsTxt = true
 
 	collector.OnHTML("article.product_pod", func(e *colly.HTMLElement) {
 		if len(recipes) >= p.maxRecipes {
-			return // Прерывание парсинга, если достигнут лимит
+			return // Прерывание парсинга, если достигнут лимит книг
 		}
 		name := e.ChildAttr("h3 a", "title")
 		if name == "" {
 			name = e.ChildText("h3 a")
 		}
-		recipe := Recipe{
+		recipe := entity.Recipe{
 			Name: name,
 			Href: e.Request.AbsoluteURL(e.ChildAttr("h3 a", "href")),
+		}
+
+		// Валидация книги
+		if err := recipe.Validate(); err != nil {
+			p.Logger.Error("Invalid recipe data", zap.Error(err))
+			return
 		}
 		p.Logger.Info("Recipe found", zap.String("Name", recipe.Name))
 		recipes = append(recipes, recipe)
 	})
 
-	// URL для парсинга — Href уже абсолютный
+	// URL для парсинга — category.Href уже абсолютный, без конкатенации
 	err := collector.Visit(category.Href)
 	if err != nil {
 		return nil, err
@@ -70,7 +75,7 @@ func (p *RecipeParser) ParseRecipes(category Category) ([]Recipe, error) {
 	return recipes, nil
 }
 
-// RecipeWorker управляет парсингом рецептов
+// RecipeWorker управляет парсингом книг
 type RecipeWorker struct {
 	Parser *RecipeParser
 }
@@ -84,7 +89,6 @@ func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.D
 // ProcessTasks запускает воркер для обработки задач из канала TaskQueue и отправки результатов в ResultQueue
 func (w *RecipeWorker) ProcessTasks(taskQueue chan Task, resultQueue chan Result) {
 	for task := range taskQueue {
-		// Обрабатываем только задачи типа "recipe"
 		if task.Type == "recipe" && task.Category != nil {
 			recipes, err := w.Parser.ParseRecipes(*task.Category)
 			if err != nil {

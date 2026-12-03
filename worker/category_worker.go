@@ -5,27 +5,31 @@ import (
 	"time"
 
 	"github.com/gocolly/colly"
+	"github.com/k46vwczbbr-alt/go-parser-books/entity"
 	"go.uber.org/zap"
 )
 
-// Category хранит информацию о категории
-type Category struct {
-	Name string
-	Href string
-}
+// Алиасы для совместимости: task_controller и ResultQueue
+// продолжают работать со старыми именами
+type Category = entity.Category
+type Recipe = entity.Recipe
 
 // CategoryParser отвечает за логику парсинга категорий
 type CategoryParser struct {
 	Collector *colly.Collector
 	Logger    *zap.Logger
-	Limiter   *RateLimiter // Добавляем лимитер
+	Limiter   *RateLimiter
 	timeout   time.Duration
 }
 
 // NewCategoryParser создает новый экземпляр CategoryParser
 func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration) *CategoryParser {
+	collector := colly.NewCollector()
+	collector.SetRequestTimeout(timeout) // сетевые сбои превращаем в ошибки, а не в молчаливое зависание
+	collector.IgnoreRobotsTxt = true
+
 	return &CategoryParser{
-		Collector: colly.NewCollector(),
+		Collector: collector,
 		Logger:    logger,
 		Limiter:   NewRateLimiter(rps),
 		timeout:   timeout,
@@ -33,15 +37,15 @@ func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration) *Cate
 }
 
 // ParseCategories выполняет сбор всех категорий
-func (p *CategoryParser) ParseCategories() ([]Category, error) {
-	var categories []Category
+func (p *CategoryParser) ParseCategories() ([]entity.Category, error) {
+	var categories []entity.Category
 
 	p.Limiter.TakeToken() // Запрашиваем токен перед выполнением запроса
 
 	p.Collector.OnHTML(".side_categories ul.nav-list li a", func(e *colly.HTMLElement) {
 		href := e.Attr("href")
-		if href == "" {
-			return
+		if !strings.Contains(href, "catalogue/category/books/") {
+			return // пропускаем служебные ссылки: books_1 ("Books") и прочий мусор
 		}
 
 		// Текст ссылки вида "Travel  (107)" — убираем счётчик в скобках
@@ -50,10 +54,17 @@ func (p *CategoryParser) ParseCategories() ([]Category, error) {
 			name = strings.TrimSpace(name[:idx])
 		}
 
-		category := Category{
+		category := entity.Category{
 			Name: name,
 			Href: e.Request.AbsoluteURL(href), // относительную ссылку делаем абсолютной
 		}
+
+		// Валидация категории
+		if err := category.Validate(); err != nil {
+			p.Logger.Error("Invalid category data", zap.Error(err))
+			return
+		}
+
 		p.Logger.Info("Category found", zap.String("Name", category.Name))
 		categories = append(categories, category)
 	})
@@ -64,8 +75,6 @@ func (p *CategoryParser) ParseCategories() ([]Category, error) {
 		return nil, err
 	}
 
-	p.Logger.Info("DEBUG: after Visit", zap.Int("count", len(categories)))
-
 	return categories, nil
 }
 
@@ -75,14 +84,13 @@ type CategoryWorker struct {
 }
 
 // NewCategoryWorker создает новый экземпляр CategoryWorker
-
 func NewCategoryWorker(logger *zap.Logger, rps int, timeout time.Duration) *CategoryWorker {
 	parser := NewCategoryParser(logger, rps, timeout)
 	return &CategoryWorker{Parser: parser}
 }
 
 // Start запускает воркер для парсинга категорий
-func (w *CategoryWorker) Start() ([]Category, error) {
+func (w *CategoryWorker) Start() ([]entity.Category, error) {
 	categories, err := w.Parser.ParseCategories()
 	if err != nil {
 		w.Parser.Logger.Error("Failed to parse categories", zap.Error(err))
