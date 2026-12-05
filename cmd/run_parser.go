@@ -14,7 +14,9 @@ import (
 	"github.com/k46vwczbbr-alt/go-parser-books/entity"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/metrics"
+	"github.com/k46vwczbbr-alt/go-parser-books/stats"
 	"github.com/k46vwczbbr-alt/go-parser-books/worker"
+
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"go.uber.org/zap"
@@ -39,6 +41,9 @@ func RunParser(args []string) error {
 
 	// Инициализация метрик
 	metrics.Init()
+
+	// Сбор статистики парсинга
+	st := stats.NewParserStats()
 
 	// Запуск HTTP-сервера для экспорта метрик
 	go startMetricsServer()
@@ -75,10 +80,10 @@ func RunParser(args []string) error {
 	memoryCache := cache.NewMemoryCache()
 
 	// Создание воркера для категорий с передачей лимитера и кеша
-	categoryWorker := worker.NewCategoryWorker(logger, rps, time.Duration(timeout)*time.Second, memoryCache)
+	categoryWorker := worker.NewCategoryWorker(logger, float64(rps), time.Duration(timeout)*time.Second, memoryCache, st)
 
 	// Создание контроллера задач с DI для работы с базой данных
-	taskController := worker.NewTaskController(categoryWorker, concurrency, logger, time.Duration(retryInterval)*time.Second, maxRetries, dbService)
+	taskController := worker.NewTaskController(categoryWorker, concurrency, logger, time.Duration(retryInterval)*time.Second, maxRetries, dbService, st)
 
 	// Запуск контроллера задач и пула воркеров
 	go taskController.Start(maxRecipes, rps, time.Duration(timeout)*time.Second)
@@ -150,5 +155,8 @@ func RunParser(args []string) error {
 
 	// Ждём естественного (или сигнального) завершения
 	<-finished
+
+	// Итоговая сводка: после close(finished) вся статистика уже собрана
+	logger.Info("Parser finished", zap.String("summary", st.Summary()))
 	return nil
 }

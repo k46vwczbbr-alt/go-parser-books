@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/k46vwczbbr-alt/go-parser-books/database"
+	"github.com/k46vwczbbr-alt/go-parser-books/stats"
 	"go.uber.org/zap"
 )
 
@@ -58,25 +59,27 @@ type TaskController struct {
 	DBService *database.DBService
 
 	stopped bool
+	st      *stats.ParserStats
 }
 
 // NewTaskController создает новый экземпляр TaskController
-func NewTaskController(categoryWorker *CategoryWorker, workersCount int, logger *zap.Logger, retryInterval time.Duration, maxRetries int, dbService *database.DBService) *TaskController {
-
+// NewTaskController создает новый экземпляр TaskController
+func NewTaskController(cw *CategoryWorker, concurrency int, logger *zap.Logger, retryInterval time.Duration, maxRetries int, db *database.DBService, st *stats.ParserStats) *TaskController {
 	return &TaskController{
-		CategoryWorker: categoryWorker,
-		RecipeWorkers:  make([]*RecipeWorker, 0, workersCount), // Создаем слайс для пула воркеров
+		CategoryWorker: cw,
+		RecipeWorkers:  make([]*RecipeWorker, 0, concurrency),
 
 		// Инициализация каналов с ограничением на количество задач
-		TaskQueue:   make(chan Task, 100),   // Лимит на 100 задач в очереди
-		ResultQueue: make(chan Result, 100), // Лимит на 100 результатов в очереди
+		TaskQueue:   make(chan Task, 100),
+		ResultQueue: make(chan Result, 100),
 
-		WorkersCount:  workersCount,
+		WorkersCount:  concurrency,
 		Logger:        logger,
 		retryInterval: retryInterval,
 		maxRetries:    maxRetries,
-		DBService:     dbService,
+		DBService:     db,
 		done:          make(chan struct{}),
+		st:            st,
 	}
 }
 
@@ -94,7 +97,7 @@ func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.D
 		tc.WorkersCount = 1
 	}
 	for i := 0; i < tc.WorkersCount; i++ {
-		worker := NewRecipeWorker(tc.Logger, maxRecipes, rps, timeout)
+		worker := NewRecipeWorker(tc.Logger, maxRecipes, rps, timeout, tc.st)
 		tc.RecipeWorkers = append(tc.RecipeWorkers, worker)
 
 		tc.workersWg.Add(1)

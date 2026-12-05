@@ -6,6 +6,7 @@ import (
 
 	"github.com/gocolly/colly"
 	"github.com/k46vwczbbr-alt/go-parser-books/entity"
+	"github.com/k46vwczbbr-alt/go-parser-books/stats"
 	"go.uber.org/zap"
 )
 
@@ -16,15 +17,17 @@ type RecipeParser struct {
 	Limiter    *RateLimiter
 	maxRecipes int
 	timeout    time.Duration
+	st         *stats.ParserStats
 }
 
 // NewRecipeWorker создает новый экземпляр RecipeWorker
-func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeWorker {
+func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration, st *stats.ParserStats) *RecipeWorker {
 	rwMutex := &sync.RWMutex{}
 	return &RecipeWorker{
-		Parser:    NewRecipeParser(logger, maxRecipes, rps, timeout),
+		Parser:    NewRecipeParser(logger, maxRecipes, rps, timeout, st),
 		DataMutex: rwMutex,
 		Cond:      sync.NewCond(rwMutex),
+		st:        st,
 	}
 }
 
@@ -34,22 +37,25 @@ type RecipeWorker struct {
 	ProcessedCount int           // общий счётчик обработанных рецептов
 	DataMutex      *sync.RWMutex // блокировка для чтения/записи счётчика
 	Cond           *sync.Cond    // условная переменная для ожидания цели
+	st             *stats.ParserStats
 }
 
 // NewRecipeParser создает новый экземпляр RecipeParser
-func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration) *RecipeParser {
+func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration, st *stats.ParserStats) *RecipeParser {
 	return &RecipeParser{
 		Collector:  colly.NewCollector(),
 		Logger:     logger,
 		Limiter:    NewRateLimiter(rps),
 		maxRecipes: maxRecipes,
 		timeout:    timeout,
+		st:         st,
 	}
 }
 
 // ParseRecipes парсит книги для заданной категории
 func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, error) {
 	var recipes []entity.Recipe
+	start := time.Now()
 
 	p.Limiter.TakeToken() // Ограничение скорости запросов
 
@@ -82,6 +88,10 @@ func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, 
 			p.Logger.Error("Invalid recipe data", zap.Error(err))
 			return
 		}
+
+		// Считаем только валидные книги
+		p.st.AddRecipe()
+
 		p.Logger.Info("Recipe found", zap.String("Name", recipe.Name))
 		recipes = append(recipes, recipe)
 	})
@@ -91,6 +101,9 @@ func (p *RecipeParser) ParseRecipes(category entity.Category) ([]entity.Recipe, 
 	if err != nil {
 		return nil, err
 	}
+
+	// Задача категории успешно завершена — фиксируем длительность
+	p.st.AddSuccessfulTask(time.Since(start))
 
 	return recipes, nil
 }
@@ -103,6 +116,7 @@ func (w *RecipeWorker) ProcessTasks(taskQueue chan Task, resultQueue chan Result
 			recipes, err := w.Parser.ParseRecipes(*task.Category)
 			if err != nil {
 				w.Parser.Logger.Error("Failed to parse recipes", zap.String("category", task.Category.Name), zap.Error(err))
+				w.st.AddFailedTask() // провал всей задачи: повторов пока нет, выбрасываем
 				continue
 			}
 

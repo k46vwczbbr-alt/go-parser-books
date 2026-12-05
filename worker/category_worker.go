@@ -8,11 +8,10 @@ import (
 	"github.com/k46vwczbbr-alt/go-parser-books/entity"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/cache"
 	"github.com/k46vwczbbr-alt/go-parser-books/pkg/metrics"
+	"github.com/k46vwczbbr-alt/go-parser-books/stats"
 	"go.uber.org/zap"
 )
 
-// Алиасы для совместимости: task_controller и ResultQueue
-// продолжают работать со старыми именами
 type Category = entity.Category
 type Recipe = entity.Recipe
 
@@ -23,15 +22,15 @@ type CategoryParser struct {
 	Limiter   *RateLimiter
 	timeout   time.Duration
 	Cache     *cache.MemoryCache
+	st        *stats.ParserStats
 }
 
 // NewCategoryParser создает новый экземпляр CategoryParser
-func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration, cache *cache.MemoryCache) *CategoryParser {
+func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration, cache *cache.MemoryCache, st *stats.ParserStats) *CategoryParser {
 	collector := colly.NewCollector()
-	collector.SetRequestTimeout(timeout) // сетевые сбои превращаем в ошибки, а не в молчаливое зависание
+	collector.SetRequestTimeout(timeout)
 	collector.IgnoreRobotsTxt = true
 
-	// Подсчёт запросов для метрик
 	collector.OnRequest(func(r *colly.Request) {
 		metrics.RequestCounter.Inc()
 	})
@@ -42,25 +41,27 @@ func NewCategoryParser(logger *zap.Logger, rps int, timeout time.Duration, cache
 		Limiter:   NewRateLimiter(rps),
 		timeout:   timeout,
 		Cache:     cache,
+		st:        st,
 	}
 }
 
-// ParseCategories выполняет сбор всех категорий
-// ParseCategories выполняет сбор всех категорий и отправляет их в канал
 func (p *CategoryParser) ParseCategories(categoryQueue chan<- entity.Category) error {
+	start := time.Now()
+
 	p.Collector.OnHTML(".side_categories ul.nav-list li a", func(e *colly.HTMLElement) {
 		href := e.Attr("href")
 		if !strings.Contains(href, "catalogue/category/books/") {
-			return // пропускаем служебные ссылки вроде "Books" из шапки
+			return
 		}
 
-		// Текст ссылки вида "Travel  (107)" — убираем счётчик в скобках
 		name := strings.TrimSpace(e.Text)
-		if idx := strings.Index(name, "("); idx > 0 {
-			name = strings.TrimSpace(name[:idx])
+
+		// Сайт содержит постороннюю ссылку "Add a comment" прямо в сайдбаре
+		// с подходящим href — отфильтровываем её по точному тексту
+		if strings.EqualFold(name, "add a comment") {
+			return
 		}
 
-		// Проверка через кеш, была ли категория уже обработана
 		if p.Cache.Exists(name) {
 			p.Logger.Info("Category already cached, skipping", zap.String("Name", name))
 			return
@@ -68,45 +69,51 @@ func (p *CategoryParser) ParseCategories(categoryQueue chan<- entity.Category) e
 
 		category := entity.Category{
 			Name: name,
-			Href: e.Request.AbsoluteURL(href), // относительную ссылку делаем абсолютной
+			Href: e.Request.AbsoluteURL(href),
 		}
 
-		// Нормализация данных категории
 		category.Normalize()
 
-		// Валидация категории
 		if err := category.Validate(); err != nil {
 			p.Logger.Error("Invalid category data", zap.Error(err))
 			return
 		}
 
-		// Добавление в кеш
 		p.Cache.Set(name)
 
-		p.Logger.Info("Category found", zap.String("Name", category.Name))
+		// Статистика: категория успешно распознана
+		p.st.AddCategory()
 
-		// Отправляем категорию в канал — дальше её подхватит потребитель
+		p.Logger.Info("Category found", zap.String("Name", category.Name))
 		categoryQueue <- category
 	})
 
-	// URL для парсинга
 	err := p.Collector.Visit("https://books.toscrape.com/")
 
-	// Закрываем канал после завершения парсинга — потребители выйдут из range
-	close(categoryQueue)
+	// Длительность всего парсинга категорий — одна "задача"
+	if err == nil {
+		p.st.AddSuccessfulTask(time.Since(start))
+	}
 
+	close(categoryQueue)
 	return err
 }
 
 // CategoryWorker управляет парсингом категорий
 type CategoryWorker struct {
 	Parser *CategoryParser
+	logger *zap.Logger
+	st     *stats.ParserStats
 }
 
 // NewCategoryWorker создает новый экземпляр CategoryWorker
-func NewCategoryWorker(logger *zap.Logger, rps int, timeout time.Duration, cache *cache.MemoryCache) *CategoryWorker {
-	parser := NewCategoryParser(logger, rps, timeout, cache)
-	return &CategoryWorker{Parser: parser}
+func NewCategoryWorker(logger *zap.Logger, rps float64, timeout time.Duration, cache *cache.MemoryCache, st *stats.ParserStats) *CategoryWorker {
+	parser := NewCategoryParser(logger, int(rps), timeout, cache, st)
+	return &CategoryWorker{
+		Parser: parser,
+		logger: logger,
+		st:     st,
+	}
 }
 
 // Start запускает воркер для парсинга категорий и отправляет их в канал
