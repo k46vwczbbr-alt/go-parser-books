@@ -12,19 +12,20 @@ import (
 
 // RecipeParser отвечает за логику парсинга книг по категориям
 type RecipeParser struct {
-	Collector  *colly.Collector
 	Logger     *zap.Logger
-	Limiter    *RateLimiter
+	Limiter    *RateLimiter // общий лимитер: один на весь пул воркеров
 	maxRecipes int
 	timeout    time.Duration
 	st         *stats.ParserStats
 }
 
-// NewRecipeWorker создает новый экземпляр RecipeWorker
-func NewRecipeWorker(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration, st *stats.ParserStats) *RecipeWorker {
+// NewRecipeWorker создает новый экземпляр RecipeWorker.
+// limiter передается снаружи — он общий для всех воркеров пула,
+// поэтому суммарная нагрузка на сайт равна rps, а не rps × количество воркеров.
+func NewRecipeWorker(logger *zap.Logger, maxRecipes int, timeout time.Duration, st *stats.ParserStats, limiter *RateLimiter) *RecipeWorker {
 	rwMutex := &sync.RWMutex{}
 	return &RecipeWorker{
-		Parser:    NewRecipeParser(logger, maxRecipes, rps, timeout, st),
+		Parser:    NewRecipeParser(logger, maxRecipes, timeout, st, limiter),
 		DataMutex: rwMutex,
 		Cond:      sync.NewCond(rwMutex),
 		st:        st,
@@ -41,11 +42,10 @@ type RecipeWorker struct {
 }
 
 // NewRecipeParser создает новый экземпляр RecipeParser
-func NewRecipeParser(logger *zap.Logger, maxRecipes int, rps int, timeout time.Duration, st *stats.ParserStats) *RecipeParser {
+func NewRecipeParser(logger *zap.Logger, maxRecipes int, timeout time.Duration, st *stats.ParserStats, limiter *RateLimiter) *RecipeParser {
 	return &RecipeParser{
-		Collector:  colly.NewCollector(),
 		Logger:     logger,
-		Limiter:    NewRateLimiter(rps),
+		Limiter:    limiter,
 		maxRecipes: maxRecipes,
 		timeout:    timeout,
 		st:         st,

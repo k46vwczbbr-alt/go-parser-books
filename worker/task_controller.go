@@ -91,14 +91,16 @@ func (tc *TaskController) WaitForRecipes(worker *RecipeWorker, targetCount int) 
 		zap.Int("count", worker.GetProcessedCount()))
 }
 
-// InitWorkerPool инициализирует пул воркеров
 func (tc *TaskController) InitWorkerPool(maxRecipes int, rps int, timeout time.Duration) {
 	if tc.WorkersCount <= 0 {
 		tc.WorkersCount = 1
 	}
+
+	// Один лимитер на весь пул воркеров
+	limiter := NewRateLimiter(rps)
+
 	for i := 0; i < tc.WorkersCount; i++ {
-		worker := NewRecipeWorker(tc.Logger, maxRecipes, rps, timeout, tc.st)
-		tc.RecipeWorkers = append(tc.RecipeWorkers, worker)
+		worker := NewRecipeWorker(tc.Logger, maxRecipes, timeout, tc.st, limiter)
 
 		tc.workersWg.Add(1)
 		go func() {
