@@ -8,6 +8,9 @@ import (
 	"strings" // Для очистки текста
 	"time"    // Для задержки между запросами
 
+	"net/http"
+	_ "net/http/pprof"
+
 	"github.com/gocolly/colly/v2" // Веб-скрапинг
 	"github.com/k46vwczbbr-alt/go-parser-books/cmd"
 	"go.uber.org/zap"  // Логирование
@@ -341,6 +344,11 @@ func (c *CLI) Run() {
 // ---------- Точка входа ----------
 
 func main() {
+	go func() {
+		log.Println("Starting pprof server on :6060")
+		log.Println(http.ListenAndServe("localhost:6060", nil))
+	}()
+
 	// Загрузка конфигурации
 	cfg, err := LoadConfig("config/config.yaml")
 	if err != nil {
